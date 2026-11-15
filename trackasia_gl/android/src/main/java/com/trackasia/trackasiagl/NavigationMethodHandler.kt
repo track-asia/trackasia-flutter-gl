@@ -17,6 +17,9 @@ import com.trackasia.navigation.core.milestone.VoiceInstructionMilestone
 import com.trackasia.navigation.core.models.DirectionsResponse
 import com.trackasia.navigation.core.models.DirectionsRoute
 import com.trackasia.navigation.core.models.RouteOptions
+import com.trackasia.navigation.core.models.BannerInstructions
+import com.trackasia.navigation.core.models.BannerText
+import com.trackasia.navigation.core.models.VoiceInstructions
 import com.trackasia.navigation.core.navigation.AndroidTrackAsiaNavigation
 import com.trackasia.navigation.core.navigation.NavigationEventListener
 import com.trackasia.navigation.core.navigation.TrackAsiaNavigation
@@ -24,7 +27,6 @@ import com.trackasia.navigation.core.navigation.TrackAsiaNavigationOptions
 import com.trackasia.navigation.core.offroute.OffRouteListener
 import com.trackasia.navigation.core.routeprogress.ProgressChangeListener
 import com.trackasia.navigation.core.routeprogress.RouteProgress
-import com.trackasia.navigation.core.utils.RouteUtils
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -35,6 +37,7 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.HttpUrl.Companion.toHttpUrl
 
 class NavigationMethodHandler(private val context: Context) : MethodChannel.MethodCallHandler {
     companion object {
@@ -43,14 +46,13 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val routeUtils = RouteUtils()
     private var eventSink: EventChannel.EventSink? = null
     private var navigation: TrackAsiaNavigation? = null
     private var replayEngine: ReplayRouteLocationEngine? = null
     private var textToSpeech: TextToSpeech? = null
     private var isTextToSpeechReady = false
     private var currentRoute: DirectionsRoute? = null
-    private var currentDestination: Point? = null
+    private var currentWaypoints: List<Point> = emptyList()
     private var currentOptions = SessionOptions()
     private var latestProgress: Map<String, Any?>? = null
     private var isNavigationActive = false
@@ -96,17 +98,17 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
             return
         }
 
-        val origin = pointFromLatLng(waypoints.first())
-        val destination = pointFromLatLng(waypoints.last())
-        if (origin == null || destination == null) {
+        val coordinates = waypoints.map { pointFromLatLng(it) }
+        if (coordinates.any { it == null }) {
             postResult(result) { error("INVALID_WAYPOINTS", "Waypoint coordinates are invalid.", null) }
             return
         }
 
+        val routeWaypoints = coordinates.filterNotNull()
         val options = SessionOptions.from(call.argument<Map<String, Any?>>("options"))
-        requestRoute(origin, destination, options, { route ->
+        requestRoute(routeWaypoints, options, { route ->
             currentRoute = route
-            currentDestination = destination
+            currentWaypoints = routeWaypoints
             currentOptions = options
             postResult(result) { success(route.toFlutterMap()) }
         }, { code, message ->
@@ -184,6 +186,11 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
             val progress = routeProgress.toFlutterMap(location)
             latestProgress = progress
             emit("routeProgress", progress)
+            if (!arrivalEmitted && routeProgress.legIndex == currentRoute?.legs?.lastIndex &&
+                routeProgress.distanceRemaining <= 30.0) {
+                arrivalEmitted = true
+                emit("arrival", progress)
+            }
         })
         navigationInstance.addMilestoneEventListener(MilestoneEventListener { routeProgress, _, milestone ->
             handleMilestone(routeProgress, milestone)
@@ -227,10 +234,6 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
             }
         }
 
-        if (!arrivalEmitted && routeUtils.isArrivalEvent(routeProgress, milestone)) {
-            arrivalEmitted = true
-            emit("arrival", latestProgress ?: routeProgress.toFlutterMap(null))
-        }
     }
 
     private fun handleOffRoute(location: Location) {
@@ -239,11 +242,15 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
             return
         }
 
-        val destination = currentDestination ?: return
+        val nextWaypointIndex = ((latestProgress?.get("currentLegIndex") as? Int) ?: 0) + 1
+        val remainingWaypoints = currentWaypoints.drop(nextWaypointIndex)
+        if (remainingWaypoints.isEmpty()) return
+        val rerouteWaypoints = listOf(location.point) + remainingWaypoints
         rerouteInFlight = true
         emit("rerouting")
-        requestRoute(location.point, destination, currentOptions, { route ->
+        requestRoute(rerouteWaypoints, currentOptions, { route ->
             currentRoute = route
+            currentWaypoints = rerouteWaypoints
             replayEngine?.assign(route)
             navigation?.startNavigation(route)
             rerouteInFlight = false
@@ -255,15 +262,19 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
     }
 
     private fun requestRoute(
-        origin: Point,
-        destination: Point,
+        waypoints: List<Point>,
         options: SessionOptions,
         onSuccess: (DirectionsRoute) -> Unit,
         onFailure: (String, String) -> Unit
     ) {
-        val coordinates = "${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}"
-        val url = "https://maps.track-asia.com/route/v1/${options.profile}/$coordinates.json" +
-            "?geometries=polyline6&steps=true&overview=full&key=$ACCESS_TOKEN"
+        val coordinates = waypoints.joinToString(";") { "${it.longitude},${it.latitude}" }
+        val url = "https://maps.track-asia.com/route/v1/${options.profile}/$coordinates.json"
+            .toHttpUrl().newBuilder()
+            .addQueryParameter("geometries", "polyline6")
+            .addQueryParameter("steps", "true")
+            .addQueryParameter("overview", "full")
+            .addQueryParameter("key", ACCESS_TOKEN)
+            .build()
 
         OkHttpClient().newCall(
             Request.Builder()
@@ -290,8 +301,45 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
                             onFailure("NO_ROUTES", "No navigable route returned by TrackAsia.")
                             return
                         }
+                        if (route.legs.size != waypoints.size - 1) {
+                            onFailure("INVALID_ROUTE", "The route must retain every requested stop.")
+                            return
+                        }
                         onSuccess(
                             route.copy(
+                                legs = route.legs.map { leg ->
+                                    leg.copy(steps = leg.steps.mapIndexed { index, step ->
+                                        val upcoming = leg.steps.getOrNull(index + 1) ?: step
+                                        val instruction = navigationInstruction(
+                                            upcoming.maneuver.type?.name.orEmpty(),
+                                            upcoming.maneuver.modifier?.name,
+                                            upcoming.name.orEmpty(),
+                                            options.language ?: "vi",
+                                            upcoming.maneuver.exit
+                                        )
+                                        val localize = options.language?.startsWith("vi", ignoreCase = true) != false
+                                        step.copy(
+                                            bannerInstructions = if (localize || step.bannerInstructions.isNullOrEmpty()) listOf(
+                                                BannerInstructions(
+                                                    distanceAlongGeometry = step.distance,
+                                                    primary = BannerText(
+                                                        text = instruction,
+                                                        components = emptyList(),
+                                                        type = upcoming.maneuver.type,
+                                                        modifier = upcoming.maneuver.modifier
+                                                    )
+                                                )
+                                            ) else step.bannerInstructions,
+                                            voiceInstructions = if (localize || step.voiceInstructions.isNullOrEmpty()) listOf(
+                                                VoiceInstructions(
+                                                    distanceAlongGeometry = step.distance,
+                                                    announcement = instruction,
+                                                    ssmlAnnouncement = instruction
+                                                )
+                                            ) else step.voiceInstructions
+                                        )
+                                    })
+                                },
                                 routeOptions = RouteOptions(
                                     baseUrl = "https://maps.track-asia.com/route/v1",
                                     profile = options.profile,
@@ -300,7 +348,7 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
                                     voiceInstructions = true,
                                     bannerInstructions = true,
                                     language = options.language ?: "vi",
-                                    coordinates = listOf(origin, destination),
+                                    coordinates = waypoints,
                                     geometries = "polyline6",
                                     steps = true,
                                     overview = "full",
@@ -360,7 +408,7 @@ class NavigationMethodHandler(private val context: Context) : MethodChannel.Meth
         stopNavigationInternal(emitEnded = false)
         eventSink = null
         currentRoute = null
-        currentDestination = null
+        currentWaypoints = emptyList()
         latestProgress = null
     }
 

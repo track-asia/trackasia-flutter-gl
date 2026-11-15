@@ -270,12 +270,15 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
             let isVietnam = coord.latitude > 8 && coord.latitude < 23 && coord.longitude > 102 && coord.longitude < 110
             print("   In Vietnam range: \(isVietnam)")
         }
-        print("🔄 Calculating route from \(coordinates[0]) to \(coordinates[1])")
+        guard coordinates.count == waypoints.count,
+              coordinates.allSatisfy({ CLLocationCoordinate2DIsValid($0) }) else {
+            result(FlutterError(code: "INVALID_WAYPOINTS", message: "Waypoint coordinates are invalid.", details: nil))
+            return
+        }
         
         // Use TrackAsia API and create Route object manually for full navigation UI
         calculateTrackAsiaRouteWithRouteObject(
-            from: coordinates[0], 
-            to: coordinates[1], 
+            waypoints: coordinates,
             profile: profile, 
             language: language, 
             flutterResult: result
@@ -375,25 +378,34 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
     // MARK: - TrackAsia API Route Calculation with Route Object Creation
     
     /// Calls TrackAsia routing API and creates a Route object for NavigationViewController
-    private func calculateTrackAsiaRouteWithRouteObject(from origin: CLLocationCoordinate2D, to destination: CLLocationCoordinate2D, profile: String, language: String, flutterResult: @escaping FlutterResult) {
+    private func calculateTrackAsiaRouteWithRouteObject(waypoints: [CLLocationCoordinate2D], profile: String, language: String, flutterResult: @escaping FlutterResult) {
+        guard let origin = waypoints.first, let destination = waypoints.last, waypoints.count >= 2 else {
+            flutterResult(FlutterError(code: "INVALID_WAYPOINTS", message: "At least two waypoints are required.", details: nil))
+            return
+        }
         
         // TrackAsia API endpoint - using maps.track-asia.com (correct host)
         // TrackAsia API uses 'car/walk/bike' profiles (not 'driving/walking/cycling')
         let profilePath = normalizedProfile(profile)
         let baseURL = "https://maps.track-asia.com/route/v1"
-        let coordinates = "\(origin.longitude),\(origin.latitude);\(destination.longitude),\(destination.latitude)"
+        let coordinates = waypoints.map { "\($0.longitude),\($0.latitude)" }.joined(separator: ";")
         let apiKey = "public_key"
         // IMPORTANT: URL must end with .json before query params (matching Flutter api_service.dart format)
         // CRITICAL: Use polyline6 (precision 6) to match Flutter app - NOT polyline (precision 5)
-        let urlString = "\(baseURL)/\(profilePath)/\(coordinates).json?key=\(apiKey)&overview=full&geometries=polyline6&steps=true"
+        var components = URLComponents(string: "\(baseURL)/\(profilePath)/\(coordinates).json")
+        components?.queryItems = [
+            URLQueryItem(name: "key", value: apiKey),
+            URLQueryItem(name: "overview", value: "full"),
+            URLQueryItem(name: "geometries", value: "polyline6"),
+            URLQueryItem(name: "steps", value: "true"),
+        ]
         
-        guard let url = URL(string: urlString) else {
+        guard let url = components?.url else {
             print("❌ Invalid TrackAsia URL")
             flutterResult(FlutterError(code: "INVALID_URL", message: "Invalid TrackAsia routing URL", details: nil))
             return
         }
         
-        print("🔄 Requesting route from TrackAsia: \(urlString)")
         
         var request = URLRequest(url: url)
         request.setValue("TrackAsia Flutter Navigation Plugin", forHTTPHeaderField: "User-Agent")
@@ -469,12 +481,18 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
                     
                     print("✅ TrackAsia route received: \(String(format: "%.2f", distance / 1000)) km, \(String(format: "%.1f", duration / 60)) min")
                     
-                    // Create Route object from OSRM response
+                    let legs = routeJson["legs"] as? [[String: Any]]
+                    guard legs?.count == waypoints.count - 1 else {
+                        flutterResult(FlutterError(code: "INVALID_ROUTE", message: "The route must retain every requested stop.", details: nil))
+                        return
+                    }
                     if let route = self?.createRouteFromOSRMResponse(
                         geometry: geometryString,
                         distance: distance,
                         duration: duration,
-                        legs: routeJson["legs"] as? [[String: Any]],
+                        legs: legs,
+                        waypoints: waypoints,
+                        language: language,
                         origin: origin,
                         destination: destination
                     ) {
@@ -493,10 +511,14 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
                         }
                         
                         // Convert to Flutter format
-                        let routeData = self?.convertRouteToFlutterFormat(route, waypoints: [origin, destination])
+                        let routeData = self?.convertRouteToFlutterFormat(route, waypoints: waypoints)
                         self?.currentRouteData = routeData
                         flutterResult(routeData)
                     } else {
+                        guard waypoints.count == 2 else {
+                            flutterResult(FlutterError(code: "INVALID_ROUTE", message: "Cannot construct a multi-stop navigation route.", details: nil))
+                            return
+                        }
                         print("❌ Failed to create Route object - createRouteFromOSRMResponse returned nil")
                         print("   Attempting to create simple fallback Route from geometry...")
                         
@@ -563,6 +585,8 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
         distance: Double,
         duration: Double,
         legs: [[String: Any]]?,
+        waypoints: [CLLocationCoordinate2D],
+        language: String,
         origin: CLLocationCoordinate2D,
         destination: CLLocationCoordinate2D
     ) -> Route? {
@@ -598,6 +622,8 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
         // Create RouteLeg
         let routeLegs = createRouteLegs(
             from: legs,
+            waypoints: waypoints.map { Waypoint(coordinate: $0) },
+            language: language,
             origin: originWaypoint,
             destination: destinationWaypoint,
             distance: distance,
@@ -619,6 +645,8 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
     /// Creates RouteLeg array from OSRM legs data
     private func createRouteLegs(
         from legsData: [[String: Any]]?,
+        waypoints: [Waypoint],
+        language: String,
         origin: Waypoint,
         destination: Waypoint,
         distance: Double,
@@ -634,7 +662,7 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
                 
                 // Create steps from leg steps
                 let stepsData = legData["steps"] as? [[String: Any]] ?? []
-                let steps = createRouteSteps(from: stepsData)
+                let steps = createRouteSteps(from: stepsData, language: language)
                 
                 let leg = RouteLeg(
                     steps: steps,
@@ -645,12 +673,8 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
                 )
                 
                 // Set source and destination as properties
-                if index == 0 {
-                    leg.source = origin
-                }
-                if index == legsData.count - 1 {
-                    leg.destination = destination
-                }
+                leg.source = index == 0 ? origin : waypoints[index]
+                leg.destination = index == legsData.count - 1 ? destination : waypoints[index + 1]
                 
                 routeLegs.append(leg)
             }
@@ -672,7 +696,7 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
     }
     
     /// Creates RouteStep array from OSRM steps data
-    private func createRouteSteps(from stepsData: [[String: Any]]) -> [RouteStep] {
+    private func createRouteSteps(from stepsData: [[String: Any]], language: String) -> [RouteStep] {
         var steps: [RouteStep] = []
         
         for (index, stepData) in stepsData.enumerated() {
@@ -723,10 +747,18 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
                 transportType: .automobile,
                 maneuverLocation: maneuverLoc,
                 maneuverType: type,
-                instructions: maneuverInstruction ?? "Continue on \(stepName)",
+                maneuverDirection: direction,
+                instructions: language.lowercased().hasPrefix("vi") ? navigationInstruction(
+                    type: maneuverType, modifier: maneuverModifier, road: stepName,
+                    language: language, exit: maneuverData["exit"] as? Int
+                ) : maneuverInstruction ?? navigationInstruction(
+                    type: maneuverType, modifier: maneuverModifier, road: stepName,
+                    language: language, exit: maneuverData["exit"] as? Int
+                ),
                 drivingSide: .right,
                 distance: stepDistance,
-                expectedTravelTime: stepDuration
+                expectedTravelTime: stepDuration,
+                names: stepName.isEmpty ? nil : [stepName]
             )
             
             // CRITICAL: Set step shape for coordinates - required by RouteProgress.nearbyCoordinates
@@ -739,7 +771,7 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
     }
     
     /// Parse OSRM maneuver type and modifier to MapboxDirections types
-    private func parseManeuver(type: String, modifier: String?) -> (ManeuverType, ManeuverDirection) {
+    private func parseManeuver(type: String, modifier: String?) -> (ManeuverType, ManeuverDirection?) {
         let mt: ManeuverType
         switch type {
         case "depart": mt = .depart
@@ -751,12 +783,14 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
         case "roundabout": mt = .takeRoundabout
         case "rotary": mt = .takeRotary
         case "continue": mt = .continue
-        case "fork": mt = .turn  // fork not available, use turn
-        case "new name": mt = .turn  // notification not available, use turn
+        case "fork": mt = .reachFork
+        case "new name": mt = .continue
+        case "exit roundabout": mt = .exitRoundabout
+        case "exit rotary": mt = .exitRotary
         default: mt = .turn
         }
         
-        let md: ManeuverDirection
+        let md: ManeuverDirection?
         switch modifier {
         case "left": md = .left
         case "right": md = .right
@@ -766,7 +800,7 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
         case "sharp right": md = .sharpRight
         case "uturn": md = .uTurn
         case "straight": md = .straightAhead
-        default: md = .straightAhead
+        default: md = nil
         }
         
         return (mt, md)
@@ -1026,7 +1060,7 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
 
     private func emitBanner(for routeProgress: RouteProgress, force: Bool = false) {
         let legProgress = routeProgress.currentLegProgress
-        let step = legProgress.currentStep
+        let step = legProgress.upComingStep ?? legProgress.currentStep
         let signature = "\(routeProgress.legIndex)-\(legProgress.stepIndex)"
         guard force || lastInstructionSignature != signature else { return }
         lastInstructionSignature = signature
@@ -1034,7 +1068,7 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
         let visual = legProgress.currentStepProgress.currentVisualInstruction
         let primary = visual?.primaryInstruction
         let secondary = visual?.secondaryInstruction
-        let nextStep = legProgress.upComingStep
+        let nextStep = routeProgress.currentLeg.steps.dropFirst(legProgress.stepIndex + 2).first
         let primaryText = primary?.text ?? step.instructions
         let secondaryText = secondary?.text
         let nextText = visual?.tertiaryInstruction?.text ?? nextStep?.instructions
@@ -1077,8 +1111,7 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
         guard let route = routeController?.routeProgress.route else { return }
         rerouteInFlight = false
         currentRoute = route
-        let coordinates = route.shape?.coordinates ?? []
-        let waypoints = [coordinates.first, coordinates.last].compactMap { $0 }
+        let waypoints = ([route.legs.first?.source?.coordinate] + route.legs.map { $0.destination?.coordinate }).compactMap { $0 }
         emit("reroute", data: convertRouteToFlutterFormat(route, waypoints: waypoints))
     }
 
@@ -1100,14 +1133,14 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
         along progress: RouteProgress,
         completion: @escaping (Route?, [Route]?, Error?) -> Void
     ) -> Bool {
-        guard let destination = progress.route.legs.last?.destination?.coordinate else {
+        let remainingWaypoints = progress.route.legs.dropFirst(progress.legIndex).compactMap { $0.destination?.coordinate }
+        guard !remainingWaypoints.isEmpty else {
             completion(nil, nil, NavigationBridgeError.missingDestination)
             return true
         }
 
         requestTrackAsiaRoute(
-            from: location.coordinate,
-            to: destination,
+            waypoints: [location.coordinate] + remainingWaypoints,
             profile: routeProfile
         ) { route, error in
             completion(route, route.map { [$0] }, error)
@@ -1116,6 +1149,9 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
     }
 
     func routeController(_ routeController: RouteController, didArriveAt waypoint: Waypoint?) -> Bool {
+        if routeController.routeProgress.legIndex < routeController.routeProgress.route.legs.count - 1 {
+            return true
+        }
         emitArrival(waypoint: waypoint, waypointIndex: routeController.routeProgress.legIndex)
         return false
     }
@@ -1400,12 +1436,15 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
     }
 
     private func requestTrackAsiaRoute(
-        from origin: CLLocationCoordinate2D,
-        to destination: CLLocationCoordinate2D,
+        waypoints: [CLLocationCoordinate2D],
         profile: String,
         completion: @escaping (Route?, Error?) -> Void
     ) {
-        let coordinates = "\(origin.longitude),\(origin.latitude);\(destination.longitude),\(destination.latitude)"
+        guard let origin = waypoints.first, let destination = waypoints.last, waypoints.count >= 2 else {
+            completion(nil, NavigationBridgeError.missingDestination)
+            return
+        }
+        let coordinates = waypoints.map { "\($0.longitude),\($0.latitude)" }.joined(separator: ";")
         let urlString = "https://maps.track-asia.com/route/v1/\(normalizedProfile(profile))/\(coordinates).json?key=public_key&overview=full&geometries=polyline6&steps=true"
         guard let url = URL(string: urlString) else {
             completion(nil, NavigationBridgeError.invalidRouteURL)
@@ -1436,11 +1475,15 @@ class NavigationMethodHandler: NSObject, FlutterStreamHandler, RouteControllerDe
                   let geometry = routeJSON["geometry"] as? String,
                   let distance = routeJSON["distance"] as? Double,
                   let duration = routeJSON["duration"] as? Double,
+                  let legs = routeJSON["legs"] as? [[String: Any]],
+                  legs.count == waypoints.count - 1,
                   let createdRoute = self?.createRouteFromOSRMResponse(
                     geometry: geometry,
                     distance: distance,
                     duration: duration,
-                    legs: routeJSON["legs"] as? [[String: Any]],
+                    legs: legs,
+                    waypoints: waypoints,
+                    language: self?.voiceLanguage ?? "vi",
                     origin: origin,
                     destination: destination
                   )
