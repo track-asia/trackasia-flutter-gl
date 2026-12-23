@@ -1,7 +1,7 @@
 # Flutter TrackAsia GL Workspace
 
 [![Pub Version](https://img.shields.io/pub/v/trackasia_gl)](https://pub.dev/packages/trackasia_gl)
-[![License](https://img.shields.io/badge/license-BSD-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-BSD-blue.svg)](trackasia_gl/LICENSE)
 
 A Flutter plugin for embedding interactive, highly customizable vector maps powered by TrackAsia Native on Android, iOS, and Web.
 
@@ -52,7 +52,7 @@ class MapScreen extends StatelessWidget {
 
 ## 📱 Platform Requirements
 
-- **Flutter**: >= 3.22.0 (khuyến nghị Flutter 3.24+)
+- **Flutter**: >= 3.22.0 (Flutter 3.24+ recommended)
 - **Android**: `minSdkVersion 26`, `compileSdkVersion 35`, Android NDK `27.0.12077973`
 - **iOS**: iOS 14.0+ (deployment target)
 
